@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>WIREFRAME // RED HORIZON</title>
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+
+  #stage {
+    position: fixed;
+    inset: 0;
+    background: #000;
+  }
+
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* --- CRT overlays ------------------------------------------------ */
+
+  .overlay {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  /* horizontal scanlines */
+  .scanlines {
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0) 0px,
+      rgba(0, 0, 0, 0) 2px,
+      rgba(0, 0, 0, 0.34) 3px,
+      rgba(0, 0, 0, 0.34) 4px
+    );
+    mix-blend-mode: multiply;
+    opacity: 0.85;
+  }
+
+  /* aperture-grille style vertical mask, very subtle */
+  .grille {
+    background: repeating-linear-gradient(
+      to right,
+      rgba(255, 40, 40, 0.05) 0px,
+      rgba(0, 0, 0, 0) 1px,
+      rgba(0, 0, 0, 0) 3px
+    );
+    mix-blend-mode: screen;
+  }
+
+  /* vignette + tube edge falloff */
+  .vignette {
+    background:
+      radial-gradient(120% 100% at 50% 55%,
+        rgba(0, 0, 0, 0) 40%,
+        rgba(0, 0, 0, 0.55) 78%,
+        rgba(0, 0, 0, 0.92) 100%);
+    box-shadow: inset 0 0 180px 40px rgba(0, 0, 0, 0.9);
+  }
+
+  /* slow phosphor flicker */
+  .flicker {
+    background: rgba(255, 30, 30, 0.035);
+    mix-blend-mode: screen;
+    animation: flick 5.5s steps(1, end) infinite;
+  }
+
+  @keyframes flick {
+    0%, 100% { opacity: 0.55; }
+    12%      { opacity: 0.20; }
+    14%      { opacity: 0.75; }
+    38%      { opacity: 0.35; }
+    62%      { opacity: 0.85; }
+    64%      { opacity: 0.40; }
+    88%      { opacity: 0.60; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .flicker { animation: none; opacity: 0.4; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c"></canvas></div>
+<div class="overlay grille"></div>
+<div class="overlay scanlines"></div>
+<div class="overlay flicker"></div>
+<div class="overlay vignette"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  const view   = document.getElementById('c');
+  const ctx    = view.getContext('2d');
+  const glow   = document.createElement('canvas');   // offscreen line pass
+  const gctx   = glow.getContext('2d');
+
+  // Bloom pyramid. Blurring a downsampled copy costs a fraction of blurring
+  // full res and buys a much wider radius, so the halo can get genuinely big.
+  const half   = document.createElement('canvas');
+  const hctx   = half.getContext('2d');
+  const quart  = document.createElement('canvas');
+  const qctx   = quart.getContext('2d');
+  const eighth = document.createElement('canvas');
+  const ectx   = eighth.getContext('2d');
+
+  // --- world ---------------------------------------------------------
+  const COLS     = 54;      // grid lines running into the distance
+  const ROWS     = 78;      // grid lines running across
+  const SPACING  = 46;      // world units between lines
+  const SPEED    = 62;      // world units per second, forward
+  const CAM_Y    = 138;     // eye height above the mean plane
+  const PITCH    = 0.085;   // radians, tilted down toward the deck
+  const NEAR_Z   = 26;      // near clip
+  const HALF_W   = (COLS * SPACING) / 2;
+
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  let dpr = 1, w = 0, h = 0, focal = 0, cx = 0, cy = 0;
+  let w2 = 0, h2 = 0, w4 = 0, h4 = 0, w8 = 0, h8 = 0;
+
+  function resize() {
+    dpr = Math.min(devicePixelRatio || 1, 2);
+    w = Math.round(innerWidth  * dpr);
+    h = Math.round(innerHeight * dpr);
+    view.width = glow.width  = w;
+    view.height = glow.height = h;
+    w2 = half.width  = Math.max(1, w >> 1);
+    h2 = half.height = Math.max(1, h >> 1);
+    w4 = quart.width  = Math.max(1, w >> 2);
+    h4 = quart.height = Math.max(1, h >> 2);
+    w8 = eighth.width  = Math.max(1, w >> 3);
+    h8 = eighth.height = Math.max(1, h >> 3);
+    focal = h * 0.92;                 // field of view, tuned for the deck
+    cx = w / 2;
+    cy = h * 0.5;
+  }
+  addEventListener('resize', resize, { passive: true });
+  resize();
+
+  // --- terrain -------------------------------------------------------
+  // Layered sines over absolute world coords, so the surface stays
+  // continuous no matter how far the camera has travelled.
+  function height(x, z, t) {
+    return 30 * Math.sin(x * 0.0052 + z * 0.0038)
+         + 19 * Math.sin(z * 0.0029 - t * 0.22)
+         + 13 * Math.sin(x * 0.0104 - z * 0.0061 + t * 0.16)
+         +  7 * Math.sin((x + z) * 0.0163 + t * 0.34);
+  }
+
+  // Project a world point (relative to the camera) to screen space.
+  // Returns false when the point is behind the near plane.
+  const p = { x: 0, y: 0, d: 0 };
+  function project(dx, dy, dz) {
+    const yr =  dy * Math.cos(PITCH) + dz * Math.sin(PITCH);
+    const zr = -dy * Math.sin(PITCH) + dz * Math.cos(PITCH);
+    if (zr < NEAR_Z) return false;
+    p.x = cx + focal * dx / zr;
+    p.y = cy - focal * yr / zr;
+    p.d = zr;
+    return true;
+  }
+
+  // --- render --------------------------------------------------------
+  const FAR     = ROWS * SPACING;
+  const BUCKETS = 10;       // depth-alpha steps for the lengthwise lines
+
+  // projected grid, allocated once and rewritten each frame
+  const N     = (COLS + 1) * (ROWS + 1);
+  const px    = new Float32Array(N);
+  const py    = new Float32Array(N);
+  const ok    = new Uint8Array(N);
+  const rowX  = new Float32Array(COLS + 1);
+  const rowY  = new Float32Array(COLS + 1);
+  const rowOk = new Uint8Array(COLS + 1);
+  const rowAlpha = new Float32Array(ROWS + 1);
+
+  const start = performance.now();
+
+  function draw(now) {
+    const t = reduced ? 0 : (now - start) / 1000;
+    const travelled = t * SPEED;
+    const base = Math.floor(travelled / SPACING) * SPACING;
+
+    // gentle drift + bob so the flight never feels rail-locked
+    const camX = Math.sin(t * 0.11) * 90;
+    const camY = CAM_Y + Math.sin(t * 0.27) * 9;
+
+    gctx.clearRect(0, 0, w, h);
+    gctx.lineJoin = 'round';
+    gctx.lineCap  = 'round';
+
+    for (let j = 0; j <= ROWS; j++) {
+      const worldZ = base + j * SPACING;
+      const relZ   = worldZ - travelled;
+      const a      = Math.pow(Math.max(0, 1 - relZ / FAR), 1.7);
+      rowAlpha[j]  = a;
+
+      for (let i = 0; i <= COLS; i++) {
+        // grid stays centred on the camera; its absolute world X drifts with it
+        const offX = -HALF_W + i * SPACING;
+        const y = height(offX + camX, worldZ, t);
+        const good = project(offX, y - camY, relZ);
+        const idx = j * (COLS + 1) + i;
+        if (good) {
+          px[idx] = p.x; py[idx] = p.y; ok[idx] = 1;
+          rowX[i] = p.x; rowY[i] = p.y; rowOk[i] = 1;
+        } else {
+          ok[idx] = 0; rowOk[i] = 0;
+        }
+      }
+
+      if (a <= 0.004) continue;
+
+      gctx.beginPath();
+      let pen = false;
+      for (let i = 0; i <= COLS; i++) {
+        if (!rowOk[i]) { pen = false; continue; }
+        if (pen) gctx.lineTo(rowX[i], rowY[i]);
+        else { gctx.moveTo(rowX[i], rowY[i]); pen = true; }
+      }
+      gctx.strokeStyle = 'rgba(255, 46, 52, ' + (a * 0.95).toFixed(3) + ')';
+      gctx.lineWidth = (0.9 + 1.8 * a) * dpr;
+      gctx.stroke();
+    }
+
+    // Lines running away from the camera. A single line spans every depth,
+    // so instead of one path per line we bucket each segment by the depth
+    // alpha at its midpoint and stroke one path per bucket — same gradient
+    // falloff as the rows, at a fraction of the stroke count.
+    for (let b = 0; b < BUCKETS; b++) {
+      const a = (b + 0.5) / BUCKETS;
+      gctx.beginPath();
+      let any = false;
+      for (let j = 0; j < ROWS; j++) {
+        const mid = (rowAlpha[j] + rowAlpha[j + 1]) * 0.5;
+        if (Math.min(BUCKETS - 1, Math.floor(mid * BUCKETS)) !== b) continue;
+        const r0 = j * (COLS + 1), r1 = r0 + COLS + 1;
+        for (let i = 0; i <= COLS; i++) {
+          if (!ok[r0 + i] || !ok[r1 + i]) continue;
+          gctx.moveTo(px[r0 + i], py[r0 + i]);
+          gctx.lineTo(px[r1 + i], py[r1 + i]);
+          any = true;
+        }
+      }
+      if (!any) continue;
+      gctx.strokeStyle = 'rgba(255, 46, 52, ' + (a * 0.72).toFixed(3) + ')';
+      gctx.lineWidth = (0.75 + 1.3 * a) * dpr;
+      gctx.stroke();
+    }
+
+    // --- bloom pyramid --------------------------------------------------
+    // Every blur runs at reduced resolution and the upscales are filter-free,
+    // so each level doubles the effective radius for a quarter of the cost.
+    // Blurring on the way up instead would run the filter at full res and
+    // costs ~5x as much for the same look.
+    hctx.globalCompositeOperation = 'copy';
+    hctx.filter = 'blur(' + (1.6 * dpr) + 'px)';
+    hctx.drawImage(glow, 0, 0, w2, h2);
+
+    qctx.globalCompositeOperation = 'copy';
+    qctx.filter = 'blur(' + (1.8 * dpr) + 'px)';
+    qctx.drawImage(half, 0, 0, w4, h4);
+
+    ectx.globalCompositeOperation = 'copy';
+    ectx.filter = 'blur(' + (2.2 * dpr) + 'px)';
+    ectx.drawImage(quart, 0, 0, w8, h8);
+
+    // --- composite --------------------------------------------------------
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, w, h);
+
+    const horizon = cy - focal * Math.tan(PITCH);
+
+    // tight + mid bloom, then crisp cores stacked additively until the
+    // crossings clip through red into hot pink-white
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 1;
+    ctx.drawImage(half, 0, 0, w, h);
+    ctx.drawImage(quart, 0, 0, w, h);
+    ctx.drawImage(glow, 0, 0);
+    ctx.drawImage(glow, 0, 0);
+    ctx.globalAlpha = 0.85;
+    ctx.drawImage(glow, 0, 0);
+
+    // fog toward the vanishing point, before the wide halo so the halo
+    // reads as light scattering *through* the haze rather than behind it
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    const fog = ctx.createLinearGradient(0, horizon - h * 0.06, 0, horizon + h * 0.30);
+    fog.addColorStop(0.00, 'rgba(0, 0, 0, 0.96)');
+    fog.addColorStop(0.35, 'rgba(0, 0, 0, 0.70)');
+    fog.addColorStop(1.00, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = fog;
+    ctx.fillRect(0, 0, w, horizon + h * 0.30);
+
+    // clamp the void above the horizon
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, w, Math.max(0, horizon - h * 0.05));
+
+    // wide atmospheric halo from the eighth-res level: the bleed that lifts
+    // the sky and washes back over the fog line
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.85;
+    ctx.drawImage(eighth, 0, 0, w, h);
+    ctx.globalAlpha = 0.55;
+    ctx.drawImage(eighth, 0, 0, w, h);
+
+    // horizon haze band: the deck bleeding into the void
+    ctx.globalAlpha = 1;
+    const haze = ctx.createLinearGradient(0, horizon - h * 0.16, 0, horizon + h * 0.20);
+    haze.addColorStop(0.00, 'rgba(90, 4, 10, 0)');
+    haze.addColorStop(0.45, 'rgba(210, 20, 30, 0.30)');
+    haze.addColorStop(1.00, 'rgba(90, 4, 10, 0)');
+    ctx.fillStyle = haze;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = 'source-over';
+
+    requestAnimationFrame(draw);
+  }
+
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
