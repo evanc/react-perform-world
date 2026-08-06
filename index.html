@@ -115,9 +115,16 @@
   const eighth = document.createElement('canvas');
   const ectx   = eighth.getContext('2d');
 
+  // The sky logo gets its own layer. It feeds the shared bloom pyramid like
+  // everything else, but it also has to be re-composited *after* the fog pass —
+  // the fog sits at 0.88 black over the upper sky, which would otherwise crush
+  // the letters to embers.
+  const logo   = document.createElement('canvas');
+  const lctx   = logo.getContext('2d');
+
   // --- world ---------------------------------------------------------
   const COLS     = 54;      // grid lines running into the distance
-  const ROWS     = 78;      // grid lines running across
+  const ROWS     = 95;      // grid lines running across
   const SPACING  = 46;      // world units between lines
   const SPEED    = 62;      // world units per second, forward
   const CAM_Y    = 138;     // eye height above the mean plane
@@ -125,10 +132,454 @@
   const NEAR_Z   = 26;      // near clip
   const HALF_W   = (COLS * SPACING) / 2;
 
+  // --- far structures ------------------------------------------------
+  // Three depth bands. Farther bands are smaller, dimmer, and shift less
+  // with the camera, which is what sells the scale: something that barely
+  // moves when you travel this fast has to be enormous.
+  // These are real geometry in world space, standing on the heightfield and
+  // projected through the same camera as the deck. Screen-space cutouts
+  // never sold it: with no converging verticals and a base that ignored the
+  // terrain, they read as stickers pasted above the horizon.
+  const ST_COUNT   = 30;
+  const ST_NEAR    = 2000;   // well inside the deck, so they stand *among* it
+  const ST_SPAN    = 9000;   // depth range a tower travels before recycling
+  const ST_FADE    = 0.55;   // fraction of that span over which it vanishes
+  const ST_EDGE    = 0.34;   // truss line opacity at the near edge
+  const ST_BUCKETS = 6;      // depth-alpha steps, as with the deck's lines
+
+  // Flip to true for the towers, or press S. Their depth bookkeeping keeps
+  // running while hidden, so they're in the right places when they return.
+  let showTowers = false;
+
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // deterministic, so the skyline is the same every load
+  function mulberry(seed) {
+    return function () {
+      seed = seed + 0x6D2B79F5 | 0;
+      let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  // A tower is an open truss: four legs tapering to a mast, ring braces at
+  // every level, and one diagonal per face flipping direction each level.
+  // Mostly air — the glow reads straight through it.
+  function makeTower(rnd, z) {
+    const L     = 4 + (rnd() * 5 | 0);
+    const total = 130 + rnd() * 260;
+    const bw    = 14 + rnd() * 30, bd = 14 + rnd() * 30;
+    const taper = 0.28 + rnd() * 0.42;
+    const levels = [];
+    for (let k = 0; k < L; k++) {
+      const f = k / (L - 1);
+      const s = 1 - (1 - taper) * f;
+      levels.push([total * f, bw * s, bd * s]);
+    }
+    // roughly half carry a wider platform at the crown
+    if (rnd() < 0.5) {
+      const topY = total, s = taper * (1.5 + rnd() * 0.7);
+      levels.push([topY + total * 0.04, bw * s, bd * s]);
+      levels.push([topY + total * 0.10, bw * s, bd * s]);
+    }
+    // Most hold station. A minority drift on their own heading, and a few
+    // change height — the only evidence that they aren't terrain.
+    return {
+      z, x: (rnd() * 2 - 1) * 0.95 * z, levels,
+      drift:     rnd() < 0.40 ? (rnd() - 0.5) * 26 : 0,
+      riseAmp:   rnd() < 0.30 ? 10 + rnd() * 26 : 0,
+      riseRate:  0.05 + rnd() * 0.10,
+      risePhase: rnd() * 6.283,
+      relZ: 0, fade: 0, bucket: -1
+    };
+  }
+
+  let towers = [];
+
+  function buildStructures() {
+    const rnd = mulberry(0x5E17);
+    towers = [];
+    for (let i = 0; i < ST_COUNT; i++) {
+      towers.push(makeTower(rnd, ST_NEAR + rnd() * ST_SPAN));
+    }
+  }
+
+  // Corner j at each level: bit 0 picks +x, bit 1 picks +z.
+  const _tx = new Float32Array(64), _ty = new Float32Array(64);
+  const _tok = new Uint8Array(64);
+  const RING = [0, 1, 1, 3, 3, 2, 2, 0];   // closes the square at one level
+
+  function seg(c, a, b) {
+    if (!_tok[a] || !_tok[b]) return;
+    c.moveTo(_tx[a], _ty[a]);
+    c.lineTo(_tx[b], _ty[b]);
+  }
+
+  function addTower(c, levels, dx, dz, base, camY) {
+    const L = Math.min(levels.length, 16);
+    for (let k = 0; k < L; k++) {
+      const lv = levels[k], y = base + lv[0] - camY, hw = lv[1], hd = lv[2];
+      for (let j = 0; j < 4; j++) {
+        const i = k * 4 + j;
+        _tok[i] = project(dx + ((j & 1) ? hw : -hw), y, dz + ((j & 2) ? hd : -hd)) ? 1 : 0;
+        if (_tok[i]) { _tx[i] = p.x; _ty[i] = p.y; }
+      }
+    }
+    for (let k = 0; k < L; k++) {
+      const b = k * 4;
+      for (let r = 0; r < 8; r += 2) seg(c, b + RING[r], b + RING[r + 1]);
+    }
+    for (let k = 0; k < L - 1; k++) {
+      const b = k * 4, n = b + 4;
+      for (let j = 0; j < 4; j++) seg(c, b + j, n + j);          // legs
+      for (let f = 0; f < 8; f += 2) {                            // cross braces
+        const a = RING[f], d = RING[f + 1];
+        if (k & 1) seg(c, b + a, n + d); else seg(c, b + d, n + a);
+      }
+    }
+  }
+
+  // --- sky logo ------------------------------------------------------
+  // A sun made of letters. It's drawn from the same red strokes as the deck
+  // and pushed through the same bloom, so it belongs to the world instead of
+  // sitting on top of it.
+  const LOGO_LINES = ['REACT-PERFORM'];
+  const LOGO_TRACK = 0.16;   // gap between glyphs, as a fraction of glyph width
+  const LOGO_LEAD  = 0.20;   // gap between lines, as a fraction of cell height
+  const LOGO_SLITS = true;   // the retrowave sun's horizontal cuts
+  let showLogo = true;
+
+  // Stroke font on a unit cell, y running down. The corners are chamfered
+  // rather than square, which is what reads as 80s computer type instead of
+  // plain vector-display capitals. bx/by are that chamfer expressed in cell
+  // fractions — passed separately so the cut stays at 45 degrees whatever
+  // aspect the cell ends up with.
+  function glyph(ch, bx, by) {
+    const b = bx, v = by, B = 1 - bx, V = 1 - by;
+    switch (ch) {
+      case 'R': return [
+        [0, 1, 0, v, b, 0, B, 0, 1, v, 1, 0.52 - v, B, 0.52, 0, 0.52],
+        [0.44, 0.52, 1, 1]
+      ];
+      case 'P': return [
+        [0, 1, 0, v, b, 0, B, 0, 1, v, 1, 0.52 - v, B, 0.52, 0, 0.52]
+      ];
+      case 'E': return [
+        [1, 0, b, 0, 0, v, 0, V, b, 1, 1, 1],
+        [0, 0.5, 0.76, 0.5]
+      ];
+      case 'F': return [
+        [1, 0, b, 0, 0, v, 0, 1],
+        [0, 0.5, 0.76, 0.5]
+      ];
+      case 'A': return [
+        [0, 1, 0, v, b, 0, B, 0, 1, v, 1, 1],
+        [0, 0.6, 1, 0.6]
+      ];
+      case 'C': return [
+        [1, 0.24, 1, v, B, 0, b, 0, 0, v, 0, V, b, 1, B, 1, 1, V, 1, 0.76]
+      ];
+      case 'O': return [
+        [0, v, b, 0, B, 0, 1, v, 1, V, B, 1, b, 1, 0, V, 0, v]
+      ];
+      case 'M': return [
+        [0, 1, 0, v, b, 0, 0.5, 0.55, B, 0, 1, v, 1, 1]
+      ];
+      case 'T': return [
+        [0, 0, 1, 0],
+        [0.5, 0, 0.5, 1]
+      ];
+      case '-': return [
+        [0.1, 0.5, 0.9, 0.5]
+      ];
+      default: return [];
+    }
+  }
+
+  // Laid-out geometry, in the logo layer's pixel space (which shares the main
+  // canvas's origin and width, so it composites at 0,0).
+  let paths = [];            // array of flat [x,y,x,y,...] polylines
+  let segX0, segY0, segX1, segY1, segLen, segCum;   // flattened for sampling
+  let segN = 0, segTotal = 0;
+  let logoLW = 1, cellH = 1, blockTop = 0, blockBot = 0, blockMidX = 0;
+
+  function layoutLogo() {
+    const cols = Math.max.apply(null, LOGO_LINES.map((s) => s.length));
+    const rows = LOGO_LINES.length;
+
+    let cellW = (w * 0.95) / (cols + (cols - 1) * LOGO_TRACK);
+
+    // The usable sky runs from just under the top edge down to where the deck
+    // fogs out. Letting the block finish a touch past that line lets the haze
+    // eat the base of the letters, which is what sells "setting sun".
+    const top = h * 0.04;
+    const bot = skyline + h * 0.045;
+    cellH = (bot - top) / (rows + (rows - 1) * LOGO_LEAD);
+
+    // Hold the letterforms inside a sane aspect band: ultrawide viewports would
+    // otherwise smear them flat, portrait ones stretch them into noodles.
+    cellW = Math.min(cellW, cellH * 1.3);
+    cellH = Math.min(cellH, cellW * 2.05);
+
+    const gap  = cellW * LOGO_TRACK;
+    const lead = cellH * LOGO_LEAD;
+    const blockH = rows * cellH + (rows - 1) * lead;
+    // Sits low in the band rather than centred: a sun belongs on the horizon,
+    // and it lets the haze take the base of the letters.
+    blockTop = top + (bot - top - blockH) * 0.30;
+    blockBot = blockTop + blockH;
+    blockMidX = w / 2;
+
+    const bev = Math.min(cellW, cellH) * 0.22;
+    const bx = bev / cellW, by = bev / cellH;
+
+    paths = [];
+    for (let r = 0; r < rows; r++) {
+      const line = LOGO_LINES[r];
+      const lineW = line.length * cellW + (line.length - 1) * gap;
+      const ox = (w - lineW) / 2;
+      const oy = blockTop + r * (cellH + lead);
+      for (let i = 0; i < line.length; i++) {
+        const gx = ox + i * (cellW + gap);
+        const gs = glyph(line[i], bx, by);
+        for (let k = 0; k < gs.length; k++) {
+          const src = gs[k], out = new Float32Array(src.length);
+          for (let m = 0; m < src.length; m += 2) {
+            out[m]     = gx + src[m] * cellW;
+            out[m + 1] = oy + src[m + 1] * cellH;
+          }
+          paths.push(out);
+        }
+      }
+    }
+
+    // Flatten to segments so lightning can pick points uniformly along the
+    // letterforms rather than clustering on whichever glyph has most vertices.
+    segN = 0;
+    for (let i = 0; i < paths.length; i++) segN += paths[i].length / 2 - 1;
+    segX0 = new Float32Array(segN); segY0 = new Float32Array(segN);
+    segX1 = new Float32Array(segN); segY1 = new Float32Array(segN);
+    segLen = new Float32Array(segN); segCum = new Float32Array(segN + 1);
+    let s = 0, acc = 0;
+    for (let i = 0; i < paths.length; i++) {
+      const q = paths[i];
+      for (let m = 0; m + 3 < q.length; m += 2, s++) {
+        segX0[s] = q[m];     segY0[s] = q[m + 1];
+        segX1[s] = q[m + 2]; segY1[s] = q[m + 3];
+        segLen[s] = Math.hypot(segX1[s] - segX0[s], segY1[s] - segY0[s]);
+        segCum[s] = acc;
+        acc += segLen[s];
+      }
+    }
+    segCum[segN] = acc;
+    segTotal = acc;
+
+    logoLW = Math.max(2 * dpr, cellH * 0.105);
+    // Live arcs hold baked pixel coordinates from the old layout, so they'd
+    // draw in the wrong place for a few frames after a resize.
+    arcs.length = 0;
+    logo.width  = w;
+    logo.height = Math.min(h, Math.ceil(blockBot + cellH * 0.7));
+  }
+
+  // --- lightning -----------------------------------------------------
+  // Arcs are generated once at spawn and only re-stroked while they live, so
+  // the per-frame cost is a handful of short paths.
+  // Lightning arrives in discrete events rather than a steady drizzle. A low
+  // uniform rate reads as a faulty sign — one lone flicker somewhere, always.
+  // Clustering the arcs into short bursts with real quiet between them is what
+  // makes it read as occasional.
+  const ARC_IDLE  = 1.4;     // background crackle, spawns per second
+  const ARC_BURST = 85;      // extra spawns per second at the peak of a strike
+  const SURGE_MIN = 3.5;     // seconds of quiet between strikes, minimum
+  const SURGE_VAR = 7;       // ...plus up to this much more
+  const arcs = [];
+  let spawnAcc = 0, surge = 0, burst = 0, nextSurge = 2;
+
+  const _sp = { x: 0, y: 0, seg: 0 };
+  function samplePt(u) {
+    let lo = 0, hi = segN - 1;
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (segCum[m + 1] <= u) lo = m + 1; else hi = m;
+    }
+    const t = segLen[lo] > 0 ? (u - segCum[lo]) / segLen[lo] : 0;
+    _sp.seg = lo;
+    _sp.x = segX0[lo] + (segX1[lo] - segX0[lo]) * t;
+    _sp.y = segY0[lo] + (segY1[lo] - segY0[lo]) * t;
+    return _sp;
+  }
+
+  // Midpoint displacement: each pass halves the offset, so four passes give
+  // 17 points with detail at every scale — the shape of a real discharge.
+  function jag(x0, y0, x1, y1, spread, passes) {
+    const pts = [x0, y0, x1, y1];
+    for (let d = 0; d < passes; d++) {
+      const s = spread / (1 << d);
+      for (let i = pts.length - 2; i >= 2; i -= 2) {
+        const ax = pts[i - 2], ay = pts[i - 1], bx = pts[i], by = pts[i + 1];
+        const dx = bx - ax, dy = by - ay;
+        const len = Math.hypot(dx, dy) || 1;
+        const o = (Math.random() * 2 - 1) * s;
+        pts.splice(i, 0, (ax + bx) * 0.5 - dy / len * o,
+                         (ay + by) * 0.5 + dx / len * o);
+      }
+    }
+    return pts;
+  }
+
+  function pushArc(pts, ttl, lw) {
+    arcs.push({ pts, ttl, age: 0, lw });
+  }
+
+  // Three flavours, and they do different jobs: crawls make the letters look
+  // electrified, jumps make the gaps between them look charged, and sparks
+  // throw light off the silhouette into the sky.
+  function spawnArc() {
+    if (!segN) return;
+    const roll = Math.random();
+
+    if (roll < 0.5) {                                   // crawl along a stroke
+      const i = samplePt(Math.random() * segTotal).seg;
+      const L = segLen[i];
+      if (L < logoLW * 2) return;
+      const span = Math.min(L, cellH * (0.25 + Math.random() * 0.75));
+      const t0 = Math.random() * (1 - span / L);
+      const t1 = t0 + span / L;
+      const dx = segX1[i] - segX0[i], dy = segY1[i] - segY0[i];
+      pushArc(jag(segX0[i] + dx * t0, segY0[i] + dy * t0,
+                  segX0[i] + dx * t1, segY0[i] + dy * t1,
+                  logoLW * 0.55, 4),
+              0.05 + Math.random() * 0.12, logoLW * 0.42);
+
+    } else if (roll < 0.85) {                           // jump across a gap
+      const a = samplePt(Math.random() * segTotal);
+      const ax = a.x, ay = a.y;
+      const b = samplePt(Math.random() * segTotal);
+      const d = Math.hypot(b.x - ax, b.y - ay);
+      if (d < logoLW * 3 || d > cellH * 1.1) return;
+      pushArc(jag(ax, ay, b.x, b.y, d * 0.16, 4),
+              0.05 + Math.random() * 0.10, logoLW * 0.34);
+
+    } else {                                            // spark off the edge
+      const a = samplePt(Math.random() * segTotal);
+      let nx = a.x - blockMidX, ny = a.y - (blockTop + blockBot) * 0.5;
+      const n = Math.hypot(nx, ny) || 1;
+      const ang = Math.atan2(ny / n, nx / n) + (Math.random() - 0.5) * 1.6;
+      const len = cellH * (0.12 + Math.random() * 0.30);
+      pushArc(jag(a.x, a.y, a.x + Math.cos(ang) * len, a.y + Math.sin(ang) * len,
+                  len * 0.22, 3),
+              0.04 + Math.random() * 0.08, logoLW * 0.28);
+    }
+  }
+
+  function strokeArc(a, k) {
+    const q = a.pts;
+    lctx.beginPath();
+    lctx.moveTo(q[0], q[1]);
+    for (let i = 2; i < q.length; i += 2) lctx.lineTo(q[i], q[i + 1]);
+    // wide red sheath, then a near-white filament; the additive composite
+    // clips the overlap to the same hot core the deck's crossings get
+    lctx.strokeStyle = 'rgba(255, 52, 58, ' + (0.55 * k).toFixed(3) + ')';
+    lctx.lineWidth = a.lw * 3.2;
+    lctx.stroke();
+    lctx.strokeStyle = 'rgba(255, 196, 198, ' + (0.95 * k).toFixed(3) + ')';
+    lctx.lineWidth = a.lw;
+    lctx.stroke();
+  }
+
+  function renderLogo(t, dt) {
+    const lh = logo.height;
+    lctx.clearRect(0, 0, w, lh);
+    lctx.globalCompositeOperation = 'source-over';
+    lctx.lineJoin = 'round';
+    lctx.lineCap  = 'round';
+
+    // Letterforms. Two passes: a soft wide body and a tight core, which is
+    // what gives the strokes a phosphor centre rather than a flat fill.
+    lctx.beginPath();
+    for (let i = 0; i < paths.length; i++) {
+      const q = paths[i];
+      lctx.moveTo(q[0], q[1]);
+      for (let m = 2; m < q.length; m += 2) lctx.lineTo(q[m], q[m + 1]);
+    }
+    lctx.strokeStyle = 'rgba(255, 46, 52, 0.62)';
+    lctx.lineWidth = logoLW;
+    lctx.stroke();
+    lctx.strokeStyle = 'rgba(255, 108, 112, 0.80)';
+    lctx.lineWidth = logoLW * 0.5;
+    lctx.stroke();
+
+    // Lightning
+    if (!reduced) {
+      spawnAcc += dt * (ARC_IDLE + burst * burst * ARC_BURST);
+      while (spawnAcc >= 1) { spawnAcc -= 1; spawnArc(); }
+
+      nextSurge -= dt;
+      if (nextSurge <= 0) {
+        nextSurge = SURGE_MIN + Math.random() * SURGE_VAR;
+        surge = 1;
+        burst = 1;
+        // a discharge long enough to bridge the whole logo
+        const a = samplePt(Math.random() * segTotal);
+        const b = samplePt(Math.random() * segTotal);
+        pushArc(jag(a.x, a.y, b.x, b.y,
+                    Math.hypot(b.x - a.x, b.y - a.y) * 0.13, 5),
+                0.12 + Math.random() * 0.10, logoLW * 0.42);
+        for (let i = 0; i < 5; i++) spawnArc();   // seed it already populated
+      }
+      // Squared above, so the burst front-loads and the tail thins out the way
+      // a discharge actually dies rather than stopping flat.
+      burst = Math.max(0, burst - dt * 1.8);
+      surge = Math.max(0, surge - dt * 4);
+    }
+
+    for (let i = arcs.length - 1; i >= 0; i--) {
+      const a = arcs[i];
+      a.age += dt;
+      if (a.age >= a.ttl) { arcs.splice(i, 1); continue; }
+      // fade out, and strobe hard while alive — steady arcs look like wire
+      strokeArc(a, (1 - a.age / a.ttl) * (0.45 + Math.random() * 0.55));
+    }
+
+    lctx.globalCompositeOperation = 'destination-out';
+    lctx.fillStyle = '#000';
+
+    // Horizontal cuts through the lower half, thickening as they descend.
+    // Straight out of the retrowave sun, and it doubles as a scanline read.
+    if (LOGO_SLITS) {
+      const split = blockTop + (blockBot - blockTop) * 0.54;
+      const zone  = blockBot - split;
+      const ph = (t * 0.05) % 1;
+      for (let i = 0; i < 9; i++) {
+        const f = (i + ph) / 9;
+        const y = split + zone * f;
+        const th = 1.2 * dpr + zone * f * f * 0.09;
+        lctx.fillRect(0, y - th * 0.5, w, th);
+      }
+    }
+
+    // Dissolve the base into the horizon haze so the sun looks half-sunk
+    // rather than pasted above the deck — but only to the degree the block
+    // actually reaches that haze. Parked high in the sky there's nothing below
+    // to hand off to, and a fixed fade just reads as the letters browning out.
+    const sink = Math.max(0, Math.min(1, 1 - (skyline - blockBot) / (cellH * 0.5)));
+    if (sink > 0.02) {
+      const fh = cellH * 0.55 * sink;
+      const fade = lctx.createLinearGradient(0, blockBot - fh, 0, blockBot);
+      fade.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      fade.addColorStop(1, 'rgba(0, 0, 0, ' + (0.8 * sink).toFixed(3) + ')');
+      lctx.fillStyle = fade;
+      lctx.fillRect(0, blockBot - fh, w, fh + 2);
+    }
+
+    lctx.globalCompositeOperation = 'source-over';
+  }
 
   let dpr = 1, w = 0, h = 0, focal = 0, cx = 0, cy = 0;
   let w2 = 0, h2 = 0, w4 = 0, h4 = 0, w8 = 0, h8 = 0;
+  let skyline = 0;   // screen y where the deck visually fogs out
 
   function resize() {
     dpr = Math.min(devicePixelRatio || 1, 2);
@@ -145,8 +596,25 @@
     focal = h * 0.92;                 // field of view, tuned for the deck
     cx = w / 2;
     cy = h * 0.5;
+
+    // The deck fogs out well before the true vanishing point, so its visible
+    // far edge sits *below* the mathematical horizon. Structures have to be
+    // anchored to that edge — pinned to the true horizon they read as
+    // floating in the sky. Project the mean plane at the distance where the
+    // grid has effectively faded to nothing.
+    const deckEnd = ROWS * SPACING * 0.82;
+    const yr = -CAM_Y * Math.cos(PITCH) + deckEnd * Math.sin(PITCH);
+    const zr =  CAM_Y * Math.sin(PITCH) + deckEnd * Math.cos(PITCH);
+    skyline = cy - focal * yr / zr;
+
+    buildStructures();
+    layoutLogo();
   }
   addEventListener('resize', resize, { passive: true });
+  addEventListener('keydown', (e) => {
+    if (e.key === 's' || e.key === 'S') showTowers = !showTowers;
+    if (e.key === 'l' || e.key === 'L') showLogo = !showLogo;
+  });
   resize();
 
   // --- terrain -------------------------------------------------------
@@ -187,9 +655,12 @@
   const rowAlpha = new Float32Array(ROWS + 1);
 
   const start = performance.now();
+  let last = start;
 
   function draw(now) {
     const t = reduced ? 0 : (now - start) / 1000;
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
     const travelled = t * SPEED;
     const base = Math.floor(travelled / SPACING) * SPACING;
 
@@ -204,7 +675,7 @@
     for (let j = 0; j <= ROWS; j++) {
       const worldZ = base + j * SPACING;
       const relZ   = worldZ - travelled;
-      const a      = Math.pow(Math.max(0, 1 - relZ / FAR), 1.7);
+      const a      = Math.pow(Math.max(0, 1 - relZ / FAR), 1.35);
       rowAlpha[j]  = a;
 
       for (let i = 0; i <= COLS; i++) {
@@ -260,6 +731,66 @@
       gctx.stroke();
     }
 
+    // --- far structures --------------------------------------------------
+    // Drawn into the same offscreen layer as the deck, so they inherit the
+    // identical bloom, colour and depth falloff. They are built from the
+    // world's own material rather than pasted on top of it.
+
+    // Depth pass: recycle anything that has drifted past the near edge to
+    // the back of the queue, where it's already faded out.
+    for (let i = 0; i < towers.length; i++) {
+      const tw = towers[i];
+      tw.relZ = tw.z - travelled;
+      while (tw.relZ < ST_NEAR) {
+        tw.z += ST_SPAN;
+        tw.relZ = tw.z - travelled;
+        tw.x = (Math.random() * 2 - 1) * 0.95 * tw.relZ + camX;
+      }
+      tw.fade = 1 - (tw.relZ - ST_NEAR) / (ST_SPAN * ST_FADE);
+      tw.bucket = tw.fade > 0
+        ? Math.min(ST_BUCKETS - 1, Math.floor(tw.fade * ST_BUCKETS)) : -1;
+    }
+
+    for (let b = 0; showTowers && b < ST_BUCKETS; b++) {
+      const a = (b + 0.5) / ST_BUCKETS;
+      gctx.beginPath();
+      let any = false;
+      for (let i = 0; i < towers.length; i++) {
+        const tw = towers[i];
+        if (tw.bucket !== b) continue;
+        const xw = tw.x + tw.drift * t;
+        // stands on the heightfield, so the base rides the swells
+        const base = height(xw, travelled + tw.relZ, t)
+          + (tw.riseAmp ? Math.sin(t * tw.riseRate + tw.risePhase) * tw.riseAmp : 0);
+        addTower(gctx, tw.levels, xw - camX, tw.relZ, base, camY);
+        any = true;
+      }
+      if (!any) continue;
+      gctx.strokeStyle = 'rgba(255, 46, 52, ' + (a * ST_EDGE).toFixed(3) + ')';
+      gctx.lineWidth = (0.55 + 0.9 * a) * dpr;
+      gctx.stroke();
+    }
+
+    // --- sky logo --------------------------------------------------------
+    // Phosphor breathing, plus the surge kick from a big discharge and the
+    // occasional dropped frame a tired tube gives you.
+    // Steady when reduced motion is asked for: the dropout is a brightness
+    // strobe, which is exactly what that preference is there to suppress.
+    const lflick = reduced ? 0.92
+      : (0.80 + 0.12 * Math.sin(t * 3.1) + 0.08 * Math.sin(t * 7.7))
+        * (Math.random() < 0.01 ? 0.5 : 1) + surge * 0.45;
+
+    if (showLogo) {
+      renderLogo(t, dt);
+      // Into the shared layer first, so the logo's halo is built by the same
+      // pyramid that blurs the deck. The core is restored after the fog.
+      gctx.globalCompositeOperation = 'lighter';
+      gctx.globalAlpha = 0.9 * lflick;
+      gctx.drawImage(logo, 0, 0);
+      gctx.globalCompositeOperation = 'source-over';
+      gctx.globalAlpha = 1;
+    }
+
     // --- bloom pyramid --------------------------------------------------
     // Every blur runs at reduced resolution and the upscales are filter-free,
     // so each level doubles the effective radius for a quarter of the cost.
@@ -301,16 +832,19 @@
     // reads as light scattering *through* the haze rather than behind it
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
-    const fog = ctx.createLinearGradient(0, horizon - h * 0.06, 0, horizon + h * 0.30);
-    fog.addColorStop(0.00, 'rgba(0, 0, 0, 0.96)');
-    fog.addColorStop(0.35, 'rgba(0, 0, 0, 0.70)');
-    fog.addColorStop(1.00, 'rgba(0, 0, 0, 0)');
+    // Sky and fog are ONE gradient over ONE fill. They were briefly split in
+    // two — sky ending at alpha 0 exactly on the horizon, fog starting at
+    // 0.90 on the next pixel — which put a hard full-width seam across the
+    // frame. Anything that spans the horizon has to be continuous through it.
+    // Above the gradient's start the first stop extrapolates, so the upper
+    // sky stays uniformly dark without needing a separate clamp.
+    const fog = ctx.createLinearGradient(0, horizon - h * 0.34, 0, horizon + h * 0.30);
+    fog.addColorStop(0.000, 'rgba(0, 0, 0, 0.88)');   // deep sky
+    fog.addColorStop(0.531, 'rgba(0, 0, 0, 0.72)');   // exactly the horizon
+    fog.addColorStop(0.728, 'rgba(0, 0, 0, 0.50)');
+    fog.addColorStop(1.000, 'rgba(0, 0, 0, 0)');
     ctx.fillStyle = fog;
     ctx.fillRect(0, 0, w, horizon + h * 0.30);
-
-    // clamp the void above the horizon
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, w, Math.max(0, horizon - h * 0.05));
 
     // wide atmospheric halo from the eighth-res level: the bleed that lifts
     // the sky and washes back over the fog line
@@ -319,6 +853,15 @@
     ctx.drawImage(eighth, 0, 0, w, h);
     ctx.globalAlpha = 0.55;
     ctx.drawImage(eighth, 0, 0, w, h);
+
+    // The logo's core, put back over the fog. Its wide halo already came
+    // through the pyramid above, so this only has to restore the filament.
+    if (showLogo) {
+      ctx.globalAlpha = 0.85 * lflick;
+      ctx.drawImage(logo, 0, 0);
+      ctx.globalAlpha = 0.60 * lflick;
+      ctx.drawImage(logo, 0, 0);
+    }
 
     // horizon haze band: the deck bleeding into the void
     ctx.globalAlpha = 1;
